@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -37,9 +38,13 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
+import java.text.DateFormat
+import java.util.Date
 import javax.crypto.AEADBadTagException
 
 class MainActivity : Activity() {
@@ -57,6 +62,7 @@ class MainActivity : Activity() {
     private var loading = false              // true while text is set programmatically
     private var afterSaveAction: (() -> Unit)? = null
     private var pickerOpen = false           // our own file picker is on screen
+    private var canWrite = true              // false when another app gave us read-only access
 
     // ---- Encryption state ----
     // The key exists only in memory while an encrypted file is open; wiped on lock.
@@ -70,6 +76,25 @@ class MainActivity : Activity() {
     private var unlockPromptShowing = false
 
     private class PendingEncrypt(val originalUri: Uri?, val originalName: String)
+
+    /** Saving by "new copy, then delete the old one" for storage that can't overwrite. */
+    private class PendingReplace(
+        val oldUri: Uri,
+        val oldName: String,
+        val onSuccess: (() -> Unit)?,
+        val onCancel: (() -> Unit)?
+    )
+    private var pendingReplace: PendingReplace? = null
+    private var replaceConfirmedFor: Uri? = null   // don't re-explain for the same file
+
+    /** The storage refused every mode that can safely replace an existing file. */
+    private class ReplaceNotSupportedException(msg: String) : IOException(msg)
+
+    /** Written, but reading it back didn't match (some cloud apps misbehave on overwrite). */
+    private class VerifyFailedException(msg: String) : IOException(msg)
+
+    private fun needsReplace(e: Exception) =
+        e is ReplaceNotSupportedException || e is VerifyFailedException || e is SecurityException
 
     // ---- Timers & clipboard ----
     private val handler = Handler(Looper.getMainLooper())
@@ -289,7 +314,10 @@ class MainActivity : Activity() {
                     afterSaveAction = action
                     save()
                 }
-                .setNegativeButton("Discard") { _, _ -> action() }
+                .setNegativeButton("Discard") { _, _ ->
+                    currentUri?.let { draftDelete(it) }
+                    action()
+                }
                 .setNeutralButton("Cancel", null)
                 .show()
         )
@@ -299,6 +327,7 @@ class MainActivity : Activity() {
         wipeKey()
         setEditorText("")
         currentUri = null
+        canWrite = true
         lockedUri = null
         fileName = DEFAULT_NAME
         dirty = false
@@ -332,7 +361,135 @@ class MainActivity : Activity() {
         if (uri == null) {
             saveAs(); return
         }
-        if (writeTo(uri)) markSaved() else afterSaveAction = null
+        if (!canWrite) {
+            offerReplace(uri); return
+        }
+        if (isVault) draftSave(uri)     // encrypted safety copy in case the write goes wrong
+        try {
+            writeVerified(uri, fresh = false)
+            draftDelete(uri)
+            markSaved()
+        } catch (e: Exception) {
+            if (needsReplace(e)) {
+                offerReplace(uri)
+            } else {
+                afterSaveAction = null
+                showSaveError(e)
+            }
+        }
+    }
+
+    /** Explains (once per file) and then saves via "new copy + delete old". */
+    private fun offerReplace(
+        oldUri: Uri,
+        onSuccess: (() -> Unit)? = null,
+        onCancel: (() -> Unit)? = null
+    ) {
+        if (replaceConfirmedFor == oldUri) {
+            startReplace(oldUri, onSuccess, onCancel); return
+        }
+        secure(
+            AlertDialog.Builder(this)
+                .setTitle("Save as a new copy?")
+                .setMessage(
+                    "Where this file is stored (for example Proton Drive or Google Drive), " +
+                        "apps aren't allowed to overwrite existing files.\n\n" +
+                        "The app can save your changes as a new file in the same folder, check it, " +
+                        "then delete the old file and give the new one its name.\n\n" +
+                        "On the next screen, just tap Save."
+                )
+                .setPositiveButton("Continue") { _, _ -> startReplace(oldUri, onSuccess, onCancel) }
+                .setNegativeButton("Cancel") { _, _ ->
+                    afterSaveAction = null
+                    onCancel?.invoke()
+                }
+                .setCancelable(false)
+                .show()
+        )
+    }
+
+    private fun startReplace(oldUri: Uri, onSuccess: (() -> Unit)?, onCancel: (() -> Unit)?) {
+        if (currentUri != oldUri) {               // e.g. the file got locked meanwhile
+            toast("Not saved. Unlock the file and save again.")
+            afterSaveAction = null
+            return
+        }
+        pendingReplace = PendingReplace(oldUri, fileName, onSuccess, onCancel)
+        val i = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = if (isVault) "application/octet-stream" else "text/plain"
+            putExtra(Intent.EXTRA_TITLE, fileName)
+            putExtra(DocumentsContract.EXTRA_INITIAL_URI, oldUri)   // open in the same folder
+        }
+        pickerOpen = true
+        startActivityForResult(i, REQ_REPLACE)
+    }
+
+    private fun finishReplace(newUri: Uri) {
+        val p = pendingReplace ?: return
+        pendingReplace = null
+        keepPermission(newUri)
+        if (currentUri != p.oldUri) {
+            // The document changed or got locked while the picker was open: never write
+            // whatever is on screen now over it, and never delete the original.
+            deleteQuietly(newUri)
+            afterSaveAction = null
+            toast("Not saved. Unlock the file and save again.")
+            return
+        }
+        if (newUri == p.oldUri) {
+            // Shouldn't happen (the picker creates a new file), but never delete what we just wrote.
+            if (writeTo(newUri)) { p.onSuccess?.invoke(); markSaved() } else p.onCancel?.invoke()
+            return
+        }
+        try {
+            writeVerified(newUri, fresh = true)
+        } catch (e: Exception) {
+            deleteQuietly(newUri)                 // remove the half-made copy; old file untouched
+            afterSaveAction = null
+            p.onCancel?.invoke()
+            showSaveError(e)
+            return
+        }
+
+        // New copy is written and verified. Only now remove the old one.
+        val deleted = deleteQuietly(p.oldUri)
+        var finalUri = newUri
+        if (deleted) {
+            releasePermission(p.oldUri)
+            if (queryName(newUri) != p.oldName) {
+                try {
+                    DocumentsContract.renameDocument(contentResolver, newUri, p.oldName)?.let {
+                        finalUri = it
+                        keepPermission(it)
+                    }
+                } catch (_: Exception) { /* storage doesn't support renaming; keep new name */ }
+            }
+        }
+        draftDelete(p.oldUri)
+        draftDelete(newUri)
+        currentUri = finalUri
+        canWrite = true
+        fileName = queryName(finalUri) ?: p.oldName
+        replaceConfirmedFor = finalUri
+        p.onSuccess?.invoke()
+        markSaved()
+
+        if (!deleted) {
+            secure(
+                AlertDialog.Builder(this)
+                    .setTitle("Saved, but the old copy is still there")
+                    .setMessage(
+                        "Your changes are saved in \"$fileName\". The older \"${p.oldName}\" couldn't be " +
+                            "deleted from here. " + (if (isVault) "Both are encrypted, but " else "") +
+                            "delete the old one yourself so you don't open it by mistake."
+                    )
+                    .setPositiveButton("OK", null)
+                    .show()
+            )
+        } else if (fileName != p.oldName) {
+            toast("Saved as \"$fileName\" (this storage can't rename files)")
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -342,6 +499,11 @@ class MainActivity : Activity() {
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) {
             afterSaveAction = null
+            pendingReplace?.let { p ->
+                pendingReplace = null
+                p.onCancel?.invoke()
+                toast("Not saved")
+            }
             pendingEncrypt?.let { p ->
                 // Encryption was cancelled: go back to the unencrypted document.
                 pendingEncrypt = null
@@ -357,12 +519,14 @@ class MainActivity : Activity() {
                 keepPermission(uri)
                 loadFile(uri)
             }
+            REQ_REPLACE -> finishReplace(uri)
             REQ_SAVE_AS -> {
                 keepPermission(uri)
                 val p = pendingEncrypt
                 pendingEncrypt = null
-                if (writeTo(uri)) {
+                if (writeTo(uri, fresh = true)) {
                     currentUri = uri
+                    canWrite = true
                     fileName = queryName(uri) ?: fileName
                     markSaved()
                     if (p?.originalUri != null && p.originalUri != uri) {
@@ -423,6 +587,7 @@ class MainActivity : Activity() {
                 wipeKey()
                 setVault(key, h.salt, h.iterations)
                 showLoaded(uri, text)
+                offerDraftRestore(uri)
             }, failed = { e ->
                 if (e is AEADBadTagException) {
                     toast("Wrong password, or the file is damaged")
@@ -438,12 +603,26 @@ class MainActivity : Activity() {
         setEditorText(text)
         editor.setSelection(0)
         currentUri = uri
+        canWrite = hasWriteAccess(uri)
         lockedUri = null
         fileName = queryName(uri) ?: DEFAULT_NAME
         dirty = false
         showUnlockedUi()
         resetSearch()
         updateTitle()
+        if (!canWrite) {
+            secure(
+                AlertDialog.Builder(this)
+                    .setTitle("Opened read-only")
+                    .setMessage(
+                        "The app that opened this file only allowed reading it. When you save, " +
+                            "the app will offer to save a new copy instead.\n\nFor normal saving, " +
+                            "open the file with ⋮ → Open… in this app."
+                    )
+                    .setPositiveButton("OK", null)
+                    .show()
+            )
+        }
         if (searchBar.visibility == View.VISIBLE) {
             runSearch()
             goToNearest()
@@ -451,53 +630,92 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Writes the editor content to [uri]. For encrypted files it:
-     *  1. encrypts, 2. checks the result decrypts back to the same text,
-     *  3. writes, 4. reads the file back and checks it matches byte for byte.
+     * Writes the editor content to [uri] and proves it worked. Throws on any problem.
+     *  1. Encrypted: encrypts and checks the result decrypts back to the same text.
+     *  2. Writes.
+     *  3. Reads the file back: encrypted files must decrypt to exactly the text,
+     *     plain files must match byte for byte.
      */
-    private fun writeTo(uri: Uri, quiet: Boolean = false): Boolean {
-        var plain: ByteArray? = null
-        return try {
-            plain = editor.text.toString().toByteArray(Charsets.UTF_8)
+    private fun writeVerified(uri: Uri, fresh: Boolean) {
+        val plain = editor.text.toString().toByteArray(Charsets.UTF_8)
+        try {
             val key = vaultKey
             val salt = vaultSalt
             val bytes = if (key != null && salt != null) {
                 val enc = VaultCrypto.encrypt(plain, key, salt, vaultIterations)
-                val check = VaultCrypto.decrypt(enc, key)
-                val same = check.contentEquals(plain)
-                check.fill(0)
-                if (!same) throw GeneralSecurityException("Encryption self-check failed; file not written")
+                if (!decryptsTo(enc, key, plain)) {
+                    throw GeneralSecurityException("Encryption self-check failed; nothing was written")
+                }
                 enc
             } else {
-                plain
+                plain.copyOf()
             }
 
-            val out = contentResolver.openOutputStream(uri, "wt")
-                ?: throw IOException("Cannot write file")
-            out.use { it.write(bytes) }
+            openForWrite(uri, fresh).use { it.write(bytes) }
 
-            if (key != null) {
-                val back = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                if (back == null || !back.contentEquals(bytes)) {
-                    throw IOException("The saved file could not be verified. Restore it from your backup if it won't open.")
-                }
-            }
-            true
-        } catch (e: Exception) {
-            if (!quiet) {
-                secure(
-                    AlertDialog.Builder(this)
-                        .setTitle("Save failed")
-                        .setMessage(e.message ?: e.toString())
-                        .setPositiveButton("Save elsewhere…") { _, _ -> saveAs() }
-                        .setNegativeButton("OK", null)
-                        .show()
+            val back = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw IOException("Couldn't read the file back to check it")
+            val ok = if (key != null) decryptsTo(back, key, plain) else back.contentEquals(bytes)
+            if (!ok) {
+                throw VerifyFailedException(
+                    "The saved file didn't check out. " +
+                        if (key != null) "Your text is kept safely (encrypted) inside the app; try Save as…" else "Try Save as…"
                 )
             }
-            false
         } finally {
-            plain?.fill(0)
+            plain.fill(0)
         }
+    }
+
+    private fun decryptsTo(data: ByteArray, key: ByteArray, plain: ByteArray): Boolean = try {
+        val d = VaultCrypto.decrypt(data, key)
+        val same = d.contentEquals(plain)
+        d.fill(0)
+        same
+    } catch (e: Exception) {
+        false
+    }
+
+    /** Write that reports its own errors. Returns true on success. */
+    private fun writeTo(uri: Uri, quiet: Boolean = false, fresh: Boolean = false): Boolean {
+        return try {
+            writeVerified(uri, fresh)
+            true
+        } catch (e: Exception) {
+            if (e is SecurityException) canWrite = false
+            if (!quiet) showSaveError(e)
+            false
+        }
+    }
+
+    private fun showSaveError(e: Exception) {
+        val msg = if (e is SecurityException) {
+            "This app wasn't given permission to change this file. Use Save elsewhere…"
+        } else {
+            e.message ?: e.toString()
+        }
+        secure(
+            AlertDialog.Builder(this)
+                .setTitle("Save failed")
+                .setMessage(msg)
+                .setPositiveButton("Save elsewhere…") { _, _ -> saveAs() }
+                .setNegativeButton("OK", null)
+                .show()
+        )
+    }
+
+    private fun deleteQuietly(uri: Uri): Boolean = try {
+        DocumentsContract.deleteDocument(contentResolver, uri)
+    } catch (e: Exception) {
+        false
+    }
+
+    private fun releasePermission(uri: Uri) {
+        try {
+            contentResolver.releasePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (_: Exception) { }
     }
 
     private fun markSaved() {
@@ -519,6 +737,44 @@ class MainActivity : Activity() {
             } catch (_: Exception) { /* temporary access only; fine */ }
         }
     }
+
+    /**
+     * Opens [uri] for writing in a mode that is guaranteed to replace the old
+     * content completely. Cloud providers (Google Drive, Proton Drive…) differ
+     * in which modes they accept, so a few safe ones are tried in turn.
+     * Plain "w" may leave old bytes at the end of a file. Encrypted files record
+     * their own length, so leftovers are ignored (and the save is verified);
+     * for plain text, "w" is only used on a file that was just created or is empty.
+     */
+    private fun openForWrite(uri: Uri, fresh: Boolean): OutputStream {
+        var lastError: Exception? = null
+        for (mode in listOf("wt", "rwt")) {
+            try {
+                contentResolver.openOutputStream(uri, mode)?.let { return it }
+            } catch (e: SecurityException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        if (fresh || isVault || querySize(uri) == 0L) {
+            try {
+                contentResolver.openOutputStream(uri, "w")?.let { return it }
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw ReplaceNotSupportedException(
+            "This storage doesn't allow changing an existing file." +
+                (lastError?.message?.let { "\n\nDetails: $it" } ?: "")
+        )
+    }
+
+    private fun hasWriteAccess(uri: Uri): Boolean =
+        checkUriPermission(
+            uri, android.os.Process.myPid(), android.os.Process.myUid(),
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        ) == PackageManager.PERMISSION_GRANTED
 
     private fun queryName(uri: Uri): String? {
         val name = try {
@@ -605,17 +861,30 @@ class MainActivity : Activity() {
                     vaultKey = newKey
                     vaultSalt = newSalt
                     vaultIterations = VaultCrypto.ITERATIONS
-                    if (writeTo(uri)) {
-                        oldKey?.fill(0)
-                        dirty = false
-                        updateTitle()
-                        toast("Password changed")
-                    } else {
+                    val revert = {
                         newKey.fill(0)
                         vaultKey = oldKey
                         vaultSalt = oldSalt
                         vaultIterations = oldIter
                         toast("Password not changed")
+                    }
+                    try {
+                        writeVerified(uri, fresh = false)
+                        oldKey?.fill(0)
+                        draftDelete(uri)
+                        dirty = false
+                        updateTitle()
+                        toast("Password changed")
+                    } catch (e: Exception) {
+                        if (needsReplace(e)) {
+                            offerReplace(uri, onSuccess = {
+                                oldKey?.fill(0)
+                                toast("Password changed")
+                            }, onCancel = revert)
+                        } else {
+                            revert()
+                            showSaveError(e)
+                        }
                     }
                 }
             }, failed = { e -> toast("Error: ${e.message}") })
@@ -649,6 +918,70 @@ class MainActivity : Activity() {
         )
     }
 
+    // ---------- Encrypted drafts (unsaved changes) ----------
+    // Stored in the app's private storage, encrypted exactly like the file itself
+    // (same password), so they are as safe as the file. Never plain text.
+
+    private fun draftFile(uri: Uri): File {
+        val dir = File(filesDir, "drafts").apply { mkdirs() }
+        val hash = MessageDigest.getInstance("SHA-256")
+            .digest(uri.toString().toByteArray()).joinToString("") { "%02x".format(it) }
+        return File(dir, hash)
+    }
+
+    private fun draftSave(uri: Uri): Boolean {
+        val key = vaultKey ?: return false
+        val salt = vaultSalt ?: return false
+        val plain = editor.text.toString().toByteArray(Charsets.UTF_8)
+        return try {
+            val enc = VaultCrypto.encrypt(plain, key, salt, vaultIterations)
+            val f = draftFile(uri)
+            val tmp = File(f.parentFile, f.name + ".tmp")
+            tmp.writeBytes(enc)
+            tmp.renameTo(f)
+        } catch (e: Exception) {
+            false
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    private fun draftDelete(uri: Uri) {
+        try { draftFile(uri).delete() } catch (_: Exception) { }
+    }
+
+    private fun offerDraftRestore(uri: Uri) {
+        val key = vaultKey ?: return
+        val f = draftFile(uri)
+        if (!f.exists()) return
+        val plain = try {
+            VaultCrypto.decrypt(f.readBytes(), key)
+        } catch (e: Exception) {
+            return   // made with a different password; leave it alone
+        }
+        val draftText = String(plain, Charsets.UTF_8)
+        plain.fill(0)
+        if (draftText == editor.text.toString()) {
+            f.delete(); return
+        }
+        val whenSaved = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+            .format(Date(f.lastModified()))
+        secure(
+            AlertDialog.Builder(this)
+                .setTitle("Unsaved changes found")
+                .setMessage("You have changes to this file from $whenSaved that weren't saved. Restore them?")
+                .setPositiveButton("Restore") { _, _ ->
+                    setEditorText(draftText)
+                    dirty = true
+                    updateTitle()
+                    toast("Restored. Tap Save to keep them.")
+                }
+                .setNegativeButton("Discard") { _, _ -> f.delete() }
+                .setCancelable(false)
+                .show()
+        )
+    }
+
     // ---------- Lock / unlock ----------
 
     private fun setVault(key: ByteArray, salt: ByteArray, iterations: Int) {
@@ -671,7 +1004,16 @@ class MainActivity : Activity() {
         if (!isVault) return
         val uri = currentUri
         if (dirty && uri != null) {
-            if (!writeTo(uri, quiet = true)) toast("Couldn't save your last changes before locking")
+            // Keep an encrypted copy of the changes first, then try to save normally.
+            val kept = draftSave(uri)
+            val saved = canWrite && try {
+                writeVerified(uri, fresh = false); true
+            } catch (e: Exception) {
+                false
+            }
+            if (saved) draftDelete(uri)
+            else if (kept) toast("Changes kept (encrypted). You'll be asked to restore them on unlock.")
+            else toast("Couldn't save your last changes before locking")
         }
         lockedUri = uri
         wipeKey()
@@ -891,8 +1233,8 @@ class MainActivity : Activity() {
         val mark = if (dirty) "• " else ""
         actionBar?.title = when {
             isLocked -> "🔒 Locked: $fileName"
-            isVault -> "🔒 $mark$fileName"
-            else -> "$mark$fileName"
+            isVault -> "🔒 $mark$fileName" + if (canWrite) "" else " (read-only)"
+            else -> "$mark$fileName" + if (canWrite) "" else " (read-only)"
         }
         invalidateOptionsMenu()
     }
@@ -1035,6 +1377,7 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_OPEN = 1
         private const val REQ_SAVE_AS = 2
+        private const val REQ_REPLACE = 3
         private const val MAX_BYTES = 2L * 1024 * 1024
         private const val MAX_HIGHLIGHTS = 1000
         private const val MIN_PASSWORD = 10
